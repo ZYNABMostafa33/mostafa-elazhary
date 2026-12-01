@@ -13,6 +13,7 @@ const ICON_PATHS = {
     receipt: '<path d="M4 2v20l2.5-1.5L9 22l2.5-1.5L14 22l2.5-1.5L19 22V2l-2.5 1.5L14 2l-2.5 1.5L9 2 6.5 3.5z"/><path d="M8 8h8"/><path d="M8 12h8"/><path d="M8 16h5"/>',
     cart: '<circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.5 3h2l2.6 12.4a2 2 0 0 0 2 1.6h7.7a2 2 0 0 0 2-1.6L21 7H6"/>',
     wallet: '<path d="M19 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0 0 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5"/><path d="M17 12h.01"/>',
+    tag: '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.2"/>',
     trash: '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6"/><path d="M14 11v6"/>',
     search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
     plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
@@ -1121,6 +1122,7 @@ const SECTION_META = {
     products:  { el: 'products-section',  title: 'المخزون',        sub: 'المنتجات والمقاسات والكميات' },
     invoice:   { el: 'invoice-section',   title: 'فواتير التجار',   sub: 'إنشاء ومتابعة فواتير الجملة' },
     retail:    { el: 'retail-section',    title: 'نقطة البيع',      sub: 'فواتير القطاعي والتجاري' },
+    offers:    { el: 'offers-section',    title: 'العروض',          sub: 'عروض الخصم على المنتجات' },
     debts:     { el: 'debts-section',     title: 'المستحقات',       sub: 'أرصدة العملاء والتجار' },
     trash:     { el: 'trash-section',     title: 'المحذوفات',       sub: 'استرجاع أو حذف نهائي خلال 30 يوم' }
 };
@@ -1155,7 +1157,7 @@ window.showSection = function (section) {
                        <button type="button" onclick="closeAllMenus(); openProfitModal()">${icon('wallet')} تقرير الأرباح</button>
                    </div>
                </div>`
-            : '';
+            : (section === 'offers' ? `<button onclick="openOfferEditor()" class="btn-primary">${icon('plus')} عرض جديد</button>` : '');
     }
 
     closeMobileNav();
@@ -1172,6 +1174,8 @@ window.showSection = function (section) {
         populateRetailProductDatalist(retailSelectedCompany);
         toggleRetailAdjustmentUI();
         updateRetailInvoiceHeader();
+    } else if (section === 'offers') {
+        if (typeof renderOffersPage === 'function') renderOffersPage();
     } else if (section === 'debts') {
         if (typeof renderDebtsList === 'function') renderDebtsList();
     } else if (section === 'trash') {
@@ -1250,6 +1254,7 @@ document.addEventListener('DOMContentLoaded', function () {
 const NAV_ITEMS = [
     { group: 'عام',       id: 'btn-dashboard', nav: 'dashboard', icon: 'dashboard', label: 'لوحة المعلومات' },
     { group: 'المبيعات',  id: 'btn-retail',    nav: 'retail',    icon: 'cart',      label: 'نقطة البيع' },
+    { group: 'المبيعات',  id: 'btn-offers',    nav: 'offers',    icon: 'tag',       label: 'العروض' },
     { group: 'المبيعات',  id: 'btn-debts',     nav: 'debts',     icon: 'users',     label: 'المستحقات' },
     { group: 'المخزون',   id: 'btn-products',  nav: 'products',  icon: 'box',       label: 'المنتجات' },
     { group: 'المخزون',   id: 'btn-scan-camera', action: 'openCameraScanModal()', icon: 'scan',  label: 'مسح كود بالكاميرا' },

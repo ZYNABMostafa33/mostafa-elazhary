@@ -414,6 +414,677 @@ function showAmountWords(inputEl) {
 }
 window.showAmountWords = showAmountWords;
 
+// ============================================================================================
+// ==================== العروض (Offers) ====================
+// العرض مش بيغيّر أسعار المنتجات نفسها أبدًا: بيتحسب وقت الفاتورة بس. لما تاريخ الانتهاء يعدّي
+// (أو توقفي العرض) الأسعار بترجع لطبيعتها لوحدها لأن سعر المنتج الأصلي ما اتلمسش.
+// ============================================================================================
+let offers = [];
+
+function escHtmlSafe(s) {
+    return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function saveOffers() {
+    try {
+        await db.collection("appData").doc("offers").set({
+            offers: offers,
+            lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
+        });
+    } catch (e) {
+        console.error("خطأ في حفظ العروض:", e);
+        try { localStorage.setItem('offers', JSON.stringify(offers)); } catch (e2) { /* ignore */ }
+    }
+}
+async function loadOffers() {
+    try {
+        const doc = await db.collection("appData").doc("offers").get();
+        offers = doc.exists ? (doc.data().offers || []) : [];
+    } catch (e) {
+        console.error("خطأ في تحميل العروض:", e);
+        try { offers = JSON.parse(localStorage.getItem('offers') || '[]') || []; } catch (e2) { offers = []; }
+    }
+    renderOffersPage();
+}
+
+function offerLabel(o) { return (o.name && o.name.trim()) ? o.name.trim() : `عرض رقم ${o.number}`; }
+function isOfferExpired(o) { return !!o.expiresAt && Date.now() > Number(o.expiresAt); }
+function isOfferLive(o) { return o && o.active !== false && !isOfferExpired(o); }
+function offerDealOf(o, kind) { return kind === 'wholesale' ? (o.wholesale || {}) : (o.retail || {}); }
+function offerEntryName(e) {
+    const p = (products || []).find(x => String(x.id) === String(e.productId));
+    return p ? p.name : e.productName;
+}
+function offerDealText(d) {
+    const v = Number(d.value) || 0;
+    if (d.mode === 'amount') return `خصم ${v} جنيه`;
+    if (d.mode === 'bundle') return `المجموعة بـ ${v} جنيه`;
+    return `خصم ${v}%`;
+}
+// سعر العرض الإجمالي من سعر المجموعة العادي
+function offerTotalFromDeal(d, regularTotal, sets) {
+    const v = Number(d.value) || 0;
+    if (d.mode === 'amount') return regularTotal - v * sets;
+    if (d.mode === 'bundle') return v * sets;
+    return regularTotal * (1 - v / 100);
+}
+
+// 1) بيرجّع أسعار الأسطر اللي عليها عروض شغالة لأصلها (ويدمج الأسطر اللي اتقسمت)
+function revertOffers(items) {
+    const live = new Set(offers.filter(isOfferLive).map(o => String(o.id)));
+    for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (!it.offerId || !live.has(String(it.offerId))) continue;
+        it.price = Number(it.offerFromPrice);
+        it.subtotal = it.price * it.qty;
+        delete it.offerId; delete it.offerName; delete it.offerFromPrice;
+        if (it.offerSplitOf !== undefined) {
+            const originId = it.offerSplitOf;
+            delete it.offerSplitOf;
+            const origin = items.find(o => o !== it && o.id === originId);
+            if (origin) {
+                origin.qty = Math.round((Number(origin.qty) + Number(it.qty)) * 100) / 100;
+                origin.subtotal = origin.price * origin.qty;
+                items.splice(i, 1);
+            }
+        }
+    }
+}
+
+// 2) بيطبّق العروض الشغالة على الأسطر. العرض بيتطبق بس لو كل منتجاته موجودة في الفاتورة.
+function applyOffersToItems(items, kind) {
+    revertOffers(items);
+    if (!kind) return;
+    const live = offers.filter(isOfferLive).filter(o => {
+        const d = offerDealOf(o, kind);
+        return d && d.enabled && Number(d.value) > 0 && Array.isArray(o.entries) && o.entries.length > 0;
+    });
+    for (const offer of live) {
+        const deal = offerDealOf(offer, kind);
+        const per = offer.entries.map(e => {
+            const name = offerEntryName(e);
+            const sizes = (e.sizes && e.sizes.length) ? e.sizes.map(String) : null;
+            const lines = items.filter(it => !it.offerId && !it.isPipe && !it.isPercentGroup
+                && it.productName === name
+                && (!sizes || sizes.includes(String(it.size)))
+                && Math.abs(Number(it.price) - Number(it.basePrice !== undefined ? it.basePrice : it.price)) < 0.005);
+            return { need: Math.max(1, Number(e.qty) || 1), lines, qty: lines.reduce((s, l) => s + (Number(l.qty) || 0), 0) };
+        });
+        const sets = Math.min(...per.map(p => Math.floor(p.qty / p.need + 1e-9)));
+        if (!(sets >= 1)) continue;
+
+        // خطة الاستهلاك: كل بند ياخد sets × الكمية المطلوبة من أسطره بالترتيب
+        const plan = [];
+        let regularTotal = 0;
+        per.forEach(p => {
+            let remaining = sets * p.need;
+            for (const line of p.lines) {
+                if (remaining <= 0) break;
+                const take = Math.min(Number(line.qty), remaining);
+                if (take <= 0) continue;
+                plan.push({ line, take });
+                regularTotal += take * Number(line.price);
+                remaining -= take;
+            }
+        });
+        const offerTotal = offerTotalFromDeal(deal, regularTotal, sets);
+        if (!(offerTotal >= 0 && offerTotal < regularTotal - 0.004)) continue;
+        const factor = offerTotal / regularTotal;
+        const label = offerLabel(offer);
+
+        plan.forEach(({ line, take }) => {
+            const from = Number(line.price);
+            const to = Math.max(0, Math.round(from * factor * 100) / 100);
+            let target = line;
+            if (take < Number(line.qty) - 1e-9) {
+                target = JSON.parse(JSON.stringify(line));
+                target.id = Date.now() + Math.floor(Math.random() * 1000000);
+                target.qty = take;
+                target.offerSplitOf = line.id;
+                line.qty = Math.round((Number(line.qty) - take) * 100) / 100;
+                line.subtotal = line.price * line.qty;
+                items.splice(items.indexOf(line) + 1, 0, target);
+            }
+            target.offerId = String(offer.id);
+            target.offerName = label;
+            target.offerFromPrice = from;
+            target.price = to;
+            target.subtotal = to * target.qty;
+        });
+    }
+}
+
+// بيعيد تطبيق العروض على الفاتورة الحالية في نقطة البيع ويحدّث الشاشة
+function refreshOffers(announce) {
+    const kind = posCurrentKind();
+    if (!kind) return;
+    const namesBefore = new Set(retailInvoice.filter(i => i.offerId).map(i => i.offerName));
+    applyOffersToItems(retailInvoice, kind);
+    renderRetailTable();
+    updateRetailTotalAndRemaining();
+    if (announce) {
+        const namesAfter = [...new Set(retailInvoice.filter(i => i.offerId).map(i => i.offerName))];
+        namesAfter.filter(n => !namesBefore.has(n)).forEach(n => showToast(`🎁 اتطبّق ${n} على الفاتورة`, 'success'));
+    }
+}
+window.refreshOffers = refreshOffers;
+
+// ---------- عرض العروض في الفواتير ----------
+function offerPriceHtml(item) {
+    if (!item.offerId) return `<span>${Number(item.price).toFixed(2)}</span>`;
+    return `<span class="flex flex-col items-center leading-tight">
+        <s class="text-slate-400 text-xs">${Number(item.offerFromPrice).toFixed(2)}</s>
+        <span class="font-bold text-emerald-600">${Number(item.price).toFixed(2)}</span></span>`;
+}
+function offerBadgeHtml(item) {
+    return item.offerId ? `<span class="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 mr-2">🎁 عرض</span>` : '';
+}
+// الطباعة: العميل بيشوف السعر القديم مشطوب والجديد + كلمة عرض (من غير تاريخ الانتهاء)
+function printOfferBadge(item) {
+    return item.offerId ? ` <span style="display:inline-block;font-size:11px;font-weight:700;padding:1px 8px;border-radius:10px;background:#DCFCE7;color:#15803D;">🎁 عرض</span>` : '';
+}
+function printOfferUnit(item) {
+    if (!item.offerId) return Number(item.price) % 1 === 0 ? String(item.price) : Number(item.price).toFixed(2);
+    return `<s style="color:#94A3B8">${Number(item.offerFromPrice).toFixed(2)}</s> <b style="color:#15803D">${Number(item.price).toFixed(2)}</b>`;
+}
+function printOfferTotal(item, fixed) {
+    const sub = Number(item.subtotal);
+    if (!item.offerId) return fixed ? sub.toFixed(2) : String(item.subtotal);
+    return `<s style="color:#94A3B8">${(Number(item.offerFromPrice) * Number(item.qty)).toFixed(2)}</s> <b style="color:#15803D">${sub.toFixed(2)}</b>`;
+}
+
+// ---------- صفحة العروض ----------
+function offerDaysLeftText(o) {
+    if (!o.expiresAt) return 'من غير تاريخ انتهاء';
+    const d = new Date(o.expiresAt).toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' });
+    if (isOfferExpired(o)) return `انتهى في ${d}`;
+    const days = Math.ceil((Number(o.expiresAt) - Date.now()) / 86400000);
+    return `ينتهي ${d} (باقي ${days} يوم)`;
+}
+function renderOffersPage() {
+    const container = document.getElementById('offers-list');
+    if (!container) return;
+    if (!offers.length) {
+        container.innerHTML = `<div class="bg-white rounded-2xl p-10 text-center text-gray-500">
+            <div class="text-4xl mb-2">🎁</div><p>لسه مفيش عروض — دوسي "عرض جديد" فوق وابدأي.</p></div>`;
+        return;
+    }
+    const sorted = offers.slice().sort((a, b) => (Number(b.number) || 0) - (Number(a.number) || 0));
+    container.innerHTML = sorted.map(o => {
+        const expired = isOfferExpired(o);
+        const paused = o.active === false;
+        const status = expired ? ['⌛ منتهي — الأسعار رجعت لطبيعتها', 'bg-slate-100 text-slate-600']
+            : paused ? ['⏸ موقوف', 'bg-amber-100 text-amber-700'] : ['🟢 شغال', 'bg-emerald-100 text-emerald-700'];
+        const entries = (o.entries || []).map(e => {
+            const sz = (e.sizes && e.sizes.length) ? `مقاس ${e.sizes.join('، ')}` : 'كل المقاسات';
+            return `<span class="inline-block bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-sm mr-1 mb-1">${escHtmlSafe(offerEntryName(e))} <span class="text-xs text-slate-400">(${sz}${Number(e.qty) > 1 ? ' × ' + e.qty : ''})</span></span>`;
+        }).join('');
+        const deals = [];
+        if (o.retail && o.retail.enabled) deals.push(`🛍️ قطاعي: ${offerDealText(o.retail)}`);
+        if (o.wholesale && o.wholesale.enabled) deals.push(`🏪 تجاري: ${offerDealText(o.wholesale)}`);
+        return `
+        <div class="card-pad ${expired ? 'opacity-70' : ''}">
+            <div class="flex items-center justify-between gap-3 flex-wrap mb-3">
+                <div class="font-extrabold text-lg text-slate-900">🎁 ${escHtmlSafe(offerLabel(o))}</div>
+                <span class="text-xs font-bold px-3 py-1 rounded-full ${status[1]}">${status[0]}</span>
+            </div>
+            <div class="mb-3">${entries}</div>
+            <div class="text-sm text-slate-700 mb-1">${deals.join(' &nbsp;|&nbsp; ') || '<span class="text-red-500">مفيش سعر متفعّل</span>'}</div>
+            <div class="text-xs text-slate-400 mb-4">📅 ${offerDaysLeftText(o)} <span class="text-slate-300">(التاريخ ده بيظهر ليكي بس، مش في الفاتورة)</span></div>
+            <div class="flex gap-2 flex-wrap">
+                <button onclick="openOfferEditor('${o.id}')" class="btn-secondary !py-2 !px-4 text-sm">✎ تعديل</button>
+                ${expired ? '' : `<button onclick="toggleOfferActive('${o.id}')" class="btn-secondary !py-2 !px-4 text-sm">${paused ? '▶ تشغيل' : '⏸ إيقاف'}</button>`}
+                <button onclick="deleteOffer('${o.id}')" class="btn-secondary !py-2 !px-4 text-sm !text-red-600">🗑 حذف</button>
+            </div>
+        </div>`;
+    }).join('');
+}
+window.renderOffersPage = renderOffersPage;
+
+window.toggleOfferActive = async function (id) {
+    const o = offers.find(x => String(x.id) === String(id));
+    if (!o) return;
+    o.active = o.active === false ? true : false;
+    await saveOffers();
+    renderOffersPage();
+    showToast(o.active ? ' تم تشغيل العرض' : ' تم إيقاف العرض — الأسعار رجعت لطبيعتها', o.active ? 'success' : 'warning');
+};
+window.deleteOffer = async function (id) {
+    const o = offers.find(x => String(x.id) === String(id));
+    if (!o) return;
+    if (!confirm(`حذف "${offerLabel(o)}"؟ الفواتير اللي اتحفظت بيه قبل كده هتفضل زي ما هي.`)) return;
+    offers = offers.filter(x => String(x.id) !== String(id));
+    await saveOffers();
+    renderOffersPage();
+    showToast(' تم حذف العرض', 'error');
+};
+
+// ---------- محرر العرض ----------
+let offerDraft = null;
+let offerPickerProduct = null;
+
+function offerNewDraft() {
+    return { id: null, name: '', entries: [], expires: '',
+        retail: { enabled: true, mode: 'percent', value: '' },
+        wholesale: { enabled: false, mode: 'percent', value: '' } };
+}
+window.openOfferEditor = function (id) {
+    const ex = id ? offers.find(o => String(o.id) === String(id)) : null;
+    if (ex) {
+        const toDay = (ts) => { const d = new Date(ts); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+        offerDraft = JSON.parse(JSON.stringify(ex));
+        offerDraft.expires = ex.expiresAt ? toDay(ex.expiresAt) : '';
+        offerDraft.retail = Object.assign({ enabled: false, mode: 'percent', value: '' }, ex.retail || {});
+        offerDraft.wholesale = Object.assign({ enabled: false, mode: 'percent', value: '' }, ex.wholesale || {});
+    } else {
+        offerDraft = offerNewDraft();
+    }
+    renderOfferEditor();
+};
+window.closeOfferEditor = function () {
+    const ov = document.getElementById('offer-editor-overlay');
+    if (ov) ov.remove();
+    offerDraft = null;
+};
+
+// سعر المجموعة العادي (تقريبي) من بيانات المنتجات
+function offerEstimateRegular(kind) {
+    let total = 0;
+    for (const e of offerDraft.entries) {
+        const p = (products || []).find(x => String(x.id) === String(e.productId));
+        if (!p) return null;
+        let vs = p.variants || [];
+        if (e.sizes && e.sizes.length) vs = vs.filter(v => e.sizes.map(String).includes(String(v.size)));
+        const prices = vs.map(v => kind === 'wholesale' ? Number(v.wholesalePrice) : Number(v.price)).filter(n => n > 0);
+        if (!prices.length) return null;
+        total += Math.min(...prices) * Math.max(1, Number(e.qty) || 1);
+    }
+    return total;
+}
+function updateOfferPreviews() {
+    ['retail', 'wholesale'].forEach(kind => {
+        const el = document.getElementById('offer-preview-' + kind);
+        const d = offerDraft && offerDraft[kind];
+        if (!el || !d || !d.enabled) return;
+        const reg = offerEstimateRegular(kind);
+        const v = Number(d.value) || 0;
+        if (reg === null) { el.textContent = kind === 'wholesale' ? 'بعض المنتجات لسه ملهاش سعر تجاري' : ''; return; }
+        if (!(v > 0)) { el.textContent = `المجموعة بسعرها العادي ≈ ${reg.toFixed(2)} جنيه`; return; }
+        const after = Math.max(0, offerTotalFromDeal(d, reg, 1));
+        el.textContent = `المجموعة بسعرها العادي ≈ ${reg.toFixed(2)} ← بالعرض ≈ ${after.toFixed(2)} جنيه (توفير ${(reg - after).toFixed(2)})`;
+    });
+}
+function offerDealEditorHtml(kind, label) {
+    const d = offerDraft[kind];
+    return `
+    <div class="rounded-2xl border-2 ${d.enabled ? (kind === 'retail' ? 'border-rose-200 bg-rose-50/40' : 'border-blue-200 bg-blue-50/40') : 'border-slate-200'} p-4">
+        <label class="flex items-center gap-2 font-bold cursor-pointer text-slate-800">
+            <input type="checkbox" class="w-5 h-5" ${d.enabled ? 'checked' : ''} onchange="offerToggleDeal('${kind}', this.checked)"> ${label}
+        </label>
+        ${d.enabled ? `
+        <div class="grid grid-cols-2 gap-3 mt-3">
+            <select class="input-base" onchange="offerSetDeal('${kind}', 'mode', this.value)">
+                <option value="percent" ${d.mode === 'percent' ? 'selected' : ''}>خصم نسبة %</option>
+                <option value="amount" ${d.mode === 'amount' ? 'selected' : ''}>خصم مبلغ (جنيه)</option>
+                <option value="bundle" ${d.mode === 'bundle' ? 'selected' : ''}>سعر المجموعة كلها</option>
+            </select>
+            <input type="number" min="0" step="0.01" class="input-base text-center font-bold" placeholder="القيمة"
+                   value="${d.value === '' ? '' : d.value}" oninput="offerSetDeal('${kind}', 'value', this.value)">
+        </div>
+        <div id="offer-preview-${kind}" class="text-xs text-slate-500 mt-2 min-h-[16px]"></div>` : ''}
+    </div>`;
+}
+function renderOfferEditor() {
+    if (!offerDraft) return;
+    let ov = document.getElementById('offer-editor-overlay');
+    if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'offer-editor-overlay';
+        ov.className = 'fixed inset-0 z-[9000] flex items-center justify-center p-3';
+        ov.style.background = 'rgba(15,23,42,.55)';
+        document.body.appendChild(ov);
+    }
+    const d = offerDraft;
+    const entriesHtml = d.entries.length ? d.entries.map((e, i) => `
+        <div class="flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+            <div class="flex-1 min-w-0">
+                <div class="font-semibold text-slate-800 truncate">${escHtmlSafe(offerEntryName(e))}</div>
+                <div class="text-xs text-slate-400">${(e.sizes && e.sizes.length) ? 'مقاس ' + e.sizes.join('، ') : 'كل المقاسات'}</div>
+            </div>
+            <label class="text-xs text-slate-400">الكمية</label>
+            <input type="number" min="1" value="${e.qty || 1}" class="input-base !py-1.5 w-16 text-center"
+                   oninput="offerSetEntryQty(${i}, this.value)">
+            <button type="button" onclick="offerRemoveEntry(${i})" class="w-8 h-8 rounded-lg text-red-500 hover:bg-red-50 text-xl leading-none">×</button>
+        </div>`).join('') : `<div class="text-sm text-slate-400 text-center py-3">لسه ماضفتيش منتجات</div>`;
+    ov.innerHTML = `
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-xl max-h-[92vh] flex flex-col" dir="rtl">
+        <div class="p-5 border-b flex items-center justify-between">
+            <h3 class="font-extrabold text-lg text-slate-900">🎁 ${d.id ? 'تعديل العرض' : 'عرض جديد'}</h3>
+            <button type="button" onclick="closeOfferEditor()" class="w-9 h-9 rounded-lg text-2xl leading-none text-slate-400 hover:bg-slate-100">×</button>
+        </div>
+        <div class="p-5 overflow-y-auto space-y-5">
+            <div>
+                <label class="field-label">اسم العرض <span class="text-slate-300 font-normal">(مش إجباري — لو فاضي هيبقى "عرض رقم ..")</span></label>
+                <input type="text" class="input-base" value="${escHtmlSafe(d.name)}" placeholder="مثال: عرض الشتاء" oninput="offerDraft.name = this.value">
+            </div>
+
+            <div>
+                <label class="field-label">منتجات العرض <span class="text-slate-300 font-normal">(العميل لازم ياخد كل المنتجات دي عشان العرض يتطبق)</span></label>
+                <div class="space-y-2 mb-3">${entriesHtml}</div>
+                <button type="button" onclick="openOfferProductPicker()" class="btn-secondary w-full">＋ اختيار منتج</button>
+            </div>
+
+            <div class="space-y-3">
+                <label class="field-label">الخصم (كل نوع سعر لوحده)</label>
+                ${offerDealEditorHtml('retail', '🛍️ على سعر القطاعي')}
+                ${offerDealEditorHtml('wholesale', '🏪 على سعر التجاري')}
+            </div>
+
+            <div>
+                <label class="field-label">تاريخ انتهاء العرض <span class="text-slate-300 font-normal">(مش إجباري)</span></label>
+                <input type="date" class="input-base" value="${d.expires || ''}" onchange="offerDraft.expires = this.value">
+                <p class="text-xs text-slate-400 mt-2 leading-relaxed">التاريخ ده بيظهر ليكي إنتي بس، مش بيتكتب في الفاتورة. بعد التاريخ ده العرض بيقف لوحده والأسعار بترجع زي ما كانت.</p>
+            </div>
+        </div>
+        <div class="p-5 border-t flex gap-3">
+            <button type="button" onclick="closeOfferEditor()" class="btn-secondary flex-1">إلغاء</button>
+            <button type="button" onclick="saveOfferDraft()" class="btn-primary flex-1">حفظ العرض</button>
+        </div>
+    </div>`;
+    updateOfferPreviews();
+}
+window.offerSetEntryQty = function (i, v) { if (offerDraft && offerDraft.entries[i]) { offerDraft.entries[i].qty = Math.max(1, parseInt(v) || 1); updateOfferPreviews(); } };
+window.offerRemoveEntry = function (i) { if (offerDraft) { offerDraft.entries.splice(i, 1); renderOfferEditor(); } };
+window.offerToggleDeal = function (kind, on) { offerDraft[kind].enabled = !!on; renderOfferEditor(); };
+window.offerSetDeal = function (kind, field, v) {
+    offerDraft[kind][field] = v;
+    if (field === 'mode') renderOfferEditor(); else updateOfferPreviews();
+};
+
+// اختيار منتج: سيرش → المنتج كله ولا مقاسات معينة
+window.openOfferProductPicker = function () {
+    offerPickerProduct = null;
+    let ov = document.getElementById('offer-picker-overlay');
+    if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'offer-picker-overlay';
+        ov.className = 'fixed inset-0 z-[9100] flex items-center justify-center p-3';
+        ov.style.background = 'rgba(15,23,42,.6)';
+        document.body.appendChild(ov);
+    }
+    renderOfferPicker();
+};
+window.closeOfferPicker = function () { const ov = document.getElementById('offer-picker-overlay'); if (ov) ov.remove(); offerPickerProduct = null; };
+function renderOfferPicker() {
+    const ov = document.getElementById('offer-picker-overlay');
+    if (!ov) return;
+    if (!offerPickerProduct) {
+        ov.innerHTML = `
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[85vh] flex flex-col" dir="rtl">
+            <div class="p-4 border-b flex items-center justify-between">
+                <h3 class="font-bold text-slate-900">اختاري المنتج</h3>
+                <button type="button" onclick="closeOfferPicker()" class="w-9 h-9 rounded-lg text-2xl leading-none text-slate-400 hover:bg-slate-100">×</button>
+            </div>
+            <div class="p-4 pb-2">
+                <input id="offer-picker-search" type="text" autocomplete="off" class="input-base" placeholder="🔍 ابحثي باسم المنتج..." oninput="renderOfferPickerList()">
+            </div>
+            <div id="offer-picker-list" class="p-4 pt-2 overflow-y-auto space-y-2"></div>
+        </div>`;
+        renderOfferPickerList();
+        const s = document.getElementById('offer-picker-search'); if (s) s.focus();
+    } else {
+        const p = offerPickerProduct;
+        ov.innerHTML = `
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[85vh] flex flex-col" dir="rtl">
+            <div class="p-4 border-b flex items-center justify-between">
+                <h3 class="font-bold text-slate-900">${escHtmlSafe(p.name)}</h3>
+                <button type="button" onclick="closeOfferPicker()" class="w-9 h-9 rounded-lg text-2xl leading-none text-slate-400 hover:bg-slate-100">×</button>
+            </div>
+            <div class="p-4 overflow-y-auto">
+                <p class="text-sm text-slate-500 mb-3">العرض يتطبق على المنتج كله بكل مقاساته، ولا على مقاسات معينة بس؟</p>
+                <button type="button" onclick="offerPickWholeProduct()" class="btn-primary w-full mb-4">✅ المنتج كله (كل المقاسات)</button>
+                <div class="text-sm font-semibold text-slate-700 mb-2">أو اختاري مقاسات معينة:</div>
+                <div class="space-y-2 mb-4">
+                    ${(p.variants || []).map((v, i) => `
+                        <label class="flex items-center gap-3 border border-slate-200 rounded-xl px-3 py-2 cursor-pointer">
+                            <input type="checkbox" class="w-5 h-5 offer-size-check" value="${escHtmlSafe(v.size)}">
+                            <span class="flex-1 font-medium">مقاس ${escHtmlSafe(v.size)}</span>
+                            <span class="text-xs text-slate-400">قطاعي ${Number(v.price) || 0}${Number(v.wholesalePrice) > 0 ? ' — تجاري ' + v.wholesalePrice : ''}</span>
+                        </label>`).join('')}
+                </div>
+                <div class="flex gap-3">
+                    <button type="button" onclick="offerPickerProduct = null; renderOfferPicker()" class="btn-secondary flex-1">رجوع</button>
+                    <button type="button" onclick="offerPickSelectedSizes()" class="btn-primary flex-1">تأكيد المقاسات</button>
+                </div>
+            </div>
+        </div>`;
+    }
+}
+window.renderOfferPickerList = function () {
+    const box = document.getElementById('offer-picker-list');
+    if (!box) return;
+    const q = normalizeArabicSearch((document.getElementById('offer-picker-search') || {}).value || '');
+    const list = (products || []).filter(p => !q || normalizeArabicSearch(p.name).includes(q)).slice(0, 60);
+    box.innerHTML = list.length ? list.map(p => `
+        <button type="button" onclick="offerPickProduct('${p.id}')" class="w-full text-right border border-slate-200 hover:border-rose-300 hover:bg-rose-50 rounded-xl px-4 py-3 transition">
+            <div class="font-semibold text-slate-800">${escHtmlSafe(p.name)}</div>
+            <div class="text-xs text-slate-400">${(p.variants || []).length} مقاس</div>
+        </button>`).join('') : `<div class="text-center text-slate-400 py-6">مفيش منتج بالاسم ده</div>`;
+};
+window.offerPickProduct = function (id) {
+    offerPickerProduct = (products || []).find(p => String(p.id) === String(id)) || null;
+    renderOfferPicker();
+};
+function offerAddEntry(sizes) {
+    const p = offerPickerProduct;
+    if (!p || !offerDraft) return;
+    const entry = { productId: p.id, productName: p.name, sizes: sizes, qty: 1 };
+    const i = offerDraft.entries.findIndex(e => String(e.productId) === String(p.id));
+    if (i >= 0) offerDraft.entries[i] = entry; else offerDraft.entries.push(entry);
+    closeOfferPicker();
+    renderOfferEditor();
+}
+window.offerPickWholeProduct = function () { offerAddEntry(null); };
+window.offerPickSelectedSizes = function () {
+    const sizes = [...document.querySelectorAll('#offer-picker-overlay .offer-size-check:checked')].map(c => c.value);
+    if (!sizes.length) return alert(' اختاري مقاس واحد على الأقل، أو دوسي "المنتج كله"');
+    offerAddEntry(sizes);
+};
+
+window.saveOfferDraft = async function () {
+    const d = offerDraft;
+    if (!d) return;
+    if (!d.entries.length) return alert(' ضيفي منتج واحد على الأقل للعرض');
+    const deals = ['retail', 'wholesale'].filter(k => d[k].enabled);
+    if (!deals.length) return alert(' فعّلي الخصم على القطاعي أو التجاري (أو الاتنين)');
+    for (const k of deals) {
+        const v = Number(d[k].value);
+        if (!(v > 0)) return alert(` اكتبي قيمة الخصم لـ ${k === 'retail' ? 'القطاعي' : 'التجاري'}`);
+        if (d[k].mode === 'percent' && v >= 100) return alert(' نسبة الخصم لازم تكون أقل من 100%');
+    }
+    const existing = d.id ? offers.find(o => String(o.id) === String(d.id)) : null;
+    const clean = (k) => ({ enabled: !!d[k].enabled, mode: d[k].mode || 'percent', value: Number(d[k].value) || 0 });
+    const obj = {
+        id: existing ? existing.id : 'o' + Date.now(),
+        number: existing ? existing.number : (offers.reduce((m, o) => Math.max(m, Number(o.number) || 0), 0) + 1),
+        name: (d.name || '').trim(),
+        entries: d.entries.map(e => ({ productId: e.productId, productName: e.productName, sizes: (e.sizes && e.sizes.length) ? e.sizes : null, qty: Math.max(1, Number(e.qty) || 1) })),
+        retail: clean('retail'),
+        wholesale: clean('wholesale'),
+        expiresAt: d.expires ? new Date(d.expires + 'T23:59:59').getTime() : null,
+        active: existing ? existing.active !== false : true,
+        createdAt: existing ? existing.createdAt : Date.now()
+    };
+    if (existing) offers[offers.indexOf(existing)] = obj; else offers.push(obj);
+    await saveOffers();
+    closeOfferEditor();
+    renderOffersPage();
+    showToast(` تم حفظ ${offerLabel(obj)}`, 'success');
+};
+
+// ============================================================================================
+// ==================== تسليم ناقص (الكمية المستلمة) ====================
+// الفاتورة بتتحفظ بالكمية المطلوبة. لو العميل أخد جزء بس، بتسجلي المستلم وبيظهر له "متبقي".
+// ============================================================================================
+function pendingQtyOf(item) {
+    if (item.deliveredQty === undefined || item.deliveredQty === null) return 0;
+    return Math.max(0, Math.round((Number(item.qty) - Number(item.deliveredQty)) * 100) / 100);
+}
+function invoicePending(inv) { return (inv.items || []).filter(it => pendingQtyOf(it) > 0); }
+function pendingNoteHtml(item) {
+    const p = pendingQtyOf(item);
+    if (!(p > 0)) return '';
+    return `<div class="text-[11px] font-bold text-red-600 mt-0.5">⚠ استلم ${Number(item.deliveredQty)} — متبقي له ${p}</div>`;
+}
+function pendingPrintNote(item) {
+    const p = pendingQtyOf(item);
+    if (!(p > 0)) return '';
+    return `<div style="font-size:11px;font-weight:700;color:#DC2626;">استلم ${Number(item.deliveredQty)} — متبقي له ${p}</div>`;
+}
+function pendingPillHtml(inv) {
+    return invoicePending(inv).length ? `<span class="inline-block text-[11px] font-bold px-2.5 py-1 rounded-full bg-red-100 text-red-700">⚠ لم يستلم كل حاجته</span>` : '';
+}
+function pendingBannerHtml(inv) {
+    const list = invoicePending(inv);
+    if (!list.length) return '';
+    return `<div class="no-print bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 mb-3 text-sm">
+        <div class="font-bold mb-1">⚠ ناقص تسليم للعميل ده:</div>
+        ${list.map(it => `<div>• ${escHtmlSafe(it.productName)} (مقاس ${escHtmlSafe(it.size)}) — استلم ${Number(it.deliveredQty)} من ${it.qty}، <b>متبقي ${pendingQtyOf(it)}</b></div>`).join('')}
+    </div>`;
+}
+
+let deliveryContext = null;
+window.openDeliveryModal = function (kind, index) {
+    const inv = getInvoiceByKind(kind, index);
+    if (!inv) return;
+    deliveryContext = { kind, index };
+    let ov = document.getElementById('delivery-overlay');
+    if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'delivery-overlay';
+        ov.className = 'fixed inset-0 z-[9000] flex items-center justify-center p-3';
+        ov.style.background = 'rgba(15,23,42,.55)';
+        document.body.appendChild(ov);
+    }
+    const rows = (inv.items || []).map((it, i) => {
+        const got = it.deliveredQty === undefined || it.deliveredQty === null ? Number(it.qty) : Number(it.deliveredQty);
+        return `
+        <div class="border border-slate-200 rounded-xl p-3 bg-white" data-delivery-row="${i}">
+            <div class="flex justify-between items-start gap-3 flex-wrap mb-2">
+                <div class="min-w-0">
+                    <div class="font-semibold text-slate-800">${escHtmlSafe(it.productName)}</div>
+                    <div class="text-xs text-slate-400">مقاس ${escHtmlSafe(it.size)}</div>
+                </div>
+                <div class="text-xs text-slate-500">المطلوب: <b>${it.qty}</b></div>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+                <label class="text-xs text-slate-500">استلم</label>
+                <input id="delivery-qty-${i}" type="number" min="0" max="${it.qty}" step="any" value="${got}" class="input-base !py-2 w-24 text-center font-bold" oninput="updateDeliveryPreview()">
+                <button type="button" class="text-xs underline text-emerald-700" onclick="document.getElementById('delivery-qty-${i}').value=${it.qty}; updateDeliveryPreview()">استلم الكل</button>
+                <button type="button" class="text-xs underline text-red-600" onclick="document.getElementById('delivery-qty-${i}').value=0; updateDeliveryPreview()">ما استلمش</button>
+                <span id="delivery-left-${i}" class="text-xs font-bold text-red-600 mr-auto"></span>
+            </div>
+        </div>`;
+    }).join('');
+    ov.innerHTML = `
+    <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col" dir="rtl">
+        <div class="p-5 border-b flex items-center justify-between">
+            <div>
+                <h3 class="font-extrabold text-lg text-slate-900">📦 تسجيل المستلم</h3>
+                <p class="text-xs text-slate-400 mt-1">${escHtmlSafe(inv.customer || 'عميل غير محدد')} — ${kind === 'retail' ? 'قطاعي' : 'تجاري'}</p>
+            </div>
+            <button type="button" onclick="closeDeliveryModal()" class="w-9 h-9 rounded-lg text-2xl leading-none text-slate-400 hover:bg-slate-100">×</button>
+        </div>
+        <div class="p-5 overflow-y-auto space-y-3">
+            <p class="text-sm text-slate-500">اكتبي الكمية اللي العميل استلمها فعلًا من كل منتج. اللي ناقص هيظهر عليه "متبقي" بالأحمر وفي صفحة المستحقات.</p>
+            ${rows || '<div class="text-center text-slate-400 py-6">مفيش منتجات</div>'}
+        </div>
+        <div class="p-5 border-t flex gap-3">
+            <button type="button" onclick="deliverAllItems()" class="btn-secondary flex-1">استلم كل حاجته</button>
+            <button type="button" onclick="saveDelivery()" class="btn-primary flex-1">حفظ</button>
+        </div>
+    </div>`;
+    updateDeliveryPreview();
+};
+window.closeDeliveryModal = function () { const ov = document.getElementById('delivery-overlay'); if (ov) ov.remove(); deliveryContext = null; };
+window.updateDeliveryPreview = function () {
+    if (!deliveryContext) return;
+    const inv = getInvoiceByKind(deliveryContext.kind, deliveryContext.index);
+    if (!inv) return;
+    (inv.items || []).forEach((it, i) => {
+        const el = document.getElementById('delivery-left-' + i);
+        const inp = document.getElementById('delivery-qty-' + i);
+        if (!el || !inp) return;
+        const got = Math.max(0, parseFloat(inp.value) || 0);
+        const left = Math.round((Number(it.qty) - got) * 100) / 100;
+        el.textContent = left > 0 ? `متبقي ${left}` : '';
+    });
+};
+window.deliverAllItems = function () {
+    if (!deliveryContext) return;
+    const inv = getInvoiceByKind(deliveryContext.kind, deliveryContext.index);
+    if (!inv) return;
+    (inv.items || []).forEach((it, i) => { const inp = document.getElementById('delivery-qty-' + i); if (inp) inp.value = it.qty; });
+    updateDeliveryPreview();
+};
+window.saveDelivery = function () {
+    if (!deliveryContext) return;
+    const { kind, index } = deliveryContext;
+    const inv = getInvoiceByKind(kind, index);
+    if (!inv) return;
+    for (let i = 0; i < (inv.items || []).length; i++) {
+        const it = inv.items[i];
+        const inp = document.getElementById('delivery-qty-' + i);
+        if (!inp) continue;
+        let got = parseFloat(inp.value);
+        if (isNaN(got)) got = Number(it.qty);
+        if (got < 0 || got > Number(it.qty) + 1e-9) return alert(` "${it.productName}": الكمية المستلمة لازم تكون من 0 لـ ${it.qty}`);
+        if (got >= Number(it.qty) - 1e-9) delete it.deliveredQty; else it.deliveredQty = Math.round(got * 100) / 100;
+    }
+    if (kind === 'retail') saveAllRetailInvoices(); else saveAllInvoices();
+    closeDeliveryModal();
+    renderPosInvoices();
+    if (typeof renderDebtsList === 'function') renderDebtsList();
+    showToast(invoicePending(inv).length ? ' تم التسجيل — لسه فيه حاجات ناقصة للعميل' : ' العميل استلم كل حاجته', invoicePending(inv).length ? 'warning' : 'success');
+};
+
+// قائمة الناس اللي عندها حاجات ناقصة (بتظهر في المستحقات)
+function getPendingDeliveries() {
+    const out = [];
+    savedRetailInvoices.forEach((inv, i) => { const p = invoicePending(inv); if (p.length) out.push({ kind: 'retail', index: i, inv, items: p }); });
+    savedInvoices.forEach((inv, i) => { const p = invoicePending(inv); if (p.length) out.push({ kind: 'invoice', index: i, inv, items: p }); });
+    out.sort((a, b) => (Number(b.inv.date) || 0) - (Number(a.inv.date) || 0));
+    return out;
+}
+function renderPendingDeliveries() {
+    const panel = document.getElementById('pending-delivery-panel');
+    if (!panel) return;
+    const list = getPendingDeliveries();
+    if (!list.length) { panel.classList.add('hidden'); panel.innerHTML = ''; return; }
+    const byCustomer = {};
+    list.forEach(e => { const n = (e.inv.customer || 'عميل غير محدد').trim(); (byCustomer[n] = byCustomer[n] || []).push(e); });
+    const names = Object.keys(byCustomer);
+    panel.classList.remove('hidden');
+    panel.innerHTML = `
+        <div class="font-extrabold text-red-700 mb-3">📦 عملاء لسه ما استلموش كل حاجتهم (${names.length})</div>
+        <div class="space-y-3">
+        ${names.map(n => `
+            <div class="bg-white rounded-xl border border-red-100 p-4">
+                <div class="font-bold text-slate-900 mb-2">${escHtmlSafe(n)}</div>
+                ${byCustomer[n].map(e => `
+                    <div class="flex flex-wrap items-start justify-between gap-3 border-t border-slate-100 pt-2 mt-2 first:border-0 first:pt-0 first:mt-0">
+                        <div class="text-sm">
+                            <div class="text-xs text-slate-400 mb-1">${e.kind === 'retail' ? '🛍️ قطاعي' : '🏪 تجاري'} — ${formatRetailDateTime(e.inv.date)}</div>
+                            ${e.items.map(it => `<div class="text-red-700">• ${escHtmlSafe(it.productName)} (مقاس ${escHtmlSafe(it.size)}): استلم ${Number(it.deliveredQty)} من ${it.qty} — <b>متبقي ${pendingQtyOf(it)}</b></div>`).join('')}
+                        </div>
+                        <button onclick="openDeliveryModal('${e.kind}', ${e.index})" class="btn-secondary !py-2 !px-3 text-xs">📦 تسجيل التسليم</button>
+                    </div>`).join('')}
+            </div>`).join('')}
+        </div>`;
+}
+window.renderPendingDeliveries = renderPendingDeliveries;
+
+
 // ==================== حماية التعديل/الحذف: كلمة سر، إلا في أول 100 ثانية ====================
 const EDIT_GRACE_SECONDS = 100;
 // القائمة المؤقتة (لازم نسبة قبل الإضافة) للبحر الأحمر / أكوا دلتا / Dr: مقفولة — المنتج بيتضاف للفاتورة على طول
@@ -2035,13 +2706,13 @@ window.editInvoiceItemTotal = function(invIndex, itemId) {
 function invoiceItemsRowsHtml(items, invIndex) {
     return items.map(item => `
         <tr class="border-b">
-            <td class="py-2 px-4 text-right">${item.productName}</td>
+            <td class="py-2 px-4 text-right">${item.productName}${offerBadgeHtml(item)}${pendingNoteHtml(item)}</td>
             <td class="py-2 px-4 text-center no-print text-slate-400 text-sm">${getCompanyLabel(item.company)}</td>
             <td class="py-2 px-4 text-center">${item.size}</td>
             <td class="py-2 px-4 text-center">
                 <div class="flex flex-col items-center justify-center gap-1">
                     <div class="flex items-center justify-center gap-2">
-                        <span>${Number(item.price).toFixed(2)}</span>
+                        ${offerPriceHtml(item)}
                         <button onclick="editInvoiceItemTotal(${invIndex}, '${item.id}')" class="text-purple-600 text-xs underline font-normal"> تحكم</button>
                     </div>
                     ${item.priceEdited ? `<div class="text-[11px] text-amber-600">كان ${Number(item.priceEditedFrom).toFixed(2)} وبقى ${Number(item.price).toFixed(2)}</div>` : ''}
@@ -2412,7 +3083,7 @@ function buildInvoiceCardHTML(inv, index) {
 
     return `
             <div class="flex justify-between items-center mb-3">
-                <div class="font-semibold">${inv.customer}</div>
+                <div class="font-semibold flex items-center gap-2 flex-wrap">${inv.customer} ${pendingPillHtml(inv)}</div>
                 <div class="text-gray-500 text-sm">${formattedDate} - ${formattedTime}</div>
             </div>
             <div class="no-print text-xs font-semibold text-amber-600 mb-2 flex items-center gap-2">
@@ -2422,6 +3093,7 @@ function buildInvoiceCardHTML(inv, index) {
                 <button type="button" onclick="toggleOriginalPriceCell(this)" title="إظهار/إخفاء المكسب" class="icon-btn-sm">${icon('eye')}</button>
             </div>
 
+            ${pendingBannerHtml(inv)}
             ${stockStatusBlockHtml(inv, 'invoice', index)}
 
             <button onclick="toggleInvoiceDetails(${index})"
@@ -2510,6 +3182,7 @@ function buildInvoiceCardHTML(inv, index) {
                             : `<span class="inv-badge-done">✓ تم السداد بالكامل</span>`)
                     }
                     ${stockUndoButtonHtml(inv, 'invoice', index)}
+                    <button onclick="openDeliveryModal('invoice', ${index})" class="inv-act inv-act-amber">📦 المستلم</button>
                     <button onclick="openReturnsModal('invoice', ${index})" class="inv-act inv-act-purple">↩ مرتجع</button>
                     <button onclick="printSavedInvoice(${index})" class="inv-act inv-act-blue">🖨 طباعة</button>
                     <button onclick="editSavedInvoice(${index})" class="inv-act inv-act-amber">✎ تعديل</button>
@@ -2837,10 +3510,10 @@ async function printSavedInvoice(index) {
                     ${inv.items.map(item => `
                         <tr>
                             <td>${qtyLabel(item)}</td>
-                            <td>${item.productName}</td>
+                            <td>${item.productName}${printOfferBadge(item)}${pendingPrintNote(item)}</td>
                             <td>${item.size}</td>
-                            <td>${item.price}</td>
-                            <td>${item.subtotal}</td>
+                            <td>${printOfferUnit(item)}</td>
+                            <td>${printOfferTotal(item, false)}</td>
                         </tr>
                     `).join('')}
                 </tbody>
@@ -2992,6 +3665,15 @@ function listenToDataChanges() {
             }
         });
 
+    // الاستماع للعروض
+    db.collection("appData").doc("offers")
+        .onSnapshot((doc) => {
+            if (doc.exists) {
+                offers = doc.data().offers || [];
+                renderOffersPage();
+            }
+        });
+
     // الاستماع لصور المنتجات
     db.collection("appData").doc("productImages")
         .onSnapshot((doc) => {
@@ -3050,6 +3732,7 @@ async function startApp() {
     await loadCompanies();
     await loadProductImages();
     await loadProducts();
+    await loadOffers();
     await loadSavedInvoices();
     
     // أضف تحميل فواتير القطاعي هنا أيضًا
@@ -3886,11 +4569,11 @@ function renderRetailTable() {
         const row = document.createElement('tr');
         row.className = 'hover:bg-gray-50';
         row.innerHTML = `
-            <td class="py-5 px-6 font-medium">${item.productName}</td>
+            <td class="py-5 px-6 font-medium">${item.productName}${offerBadgeHtml(item)}</td>
             <td class="py-5 px-6 text-center no-print text-slate-400 text-sm">${getCompanyLabel(item.company)}</td>
             <td class="py-5 px-6 text-center text-lg">${item.size}</td>
             <td class="py-5 px-6 text-center no-print text-slate-400">${Number(item.basePrice ?? item.price).toFixed(2)}</td>
-            <td class="py-5 px-6 text-center">${Number(item.price).toFixed(2)}</td>
+            <td class="py-5 px-6 text-center">${offerPriceHtml(item)}</td>
             <td class="py-5 px-6 text-center">
                 <div class="flex items-center justify-center gap-1 no-print">
                     <button onclick="updateRetailItemQty(${item.id}, ${item.qty - 1})" class="w-8 h-8 rounded-lg bg-gray-100 hover:bg-gray-200 text-lg font-bold text-gray-600">−</button>
@@ -4819,13 +5502,13 @@ function groupRetailItemsByAddedAt(items, fallbackDate) {
 function retailItemsRowsHtml(items, invIndex) {
     return items.map(item => `
         <tr class="border-b">
-            <td class="py-2 px-4 text-right">${item.productName}</td>
+            <td class="py-2 px-4 text-right">${item.productName}${offerBadgeHtml(item)}${pendingNoteHtml(item)}</td>
             <td class="py-2 px-4 text-center no-print text-slate-400 text-sm">${getCompanyLabel(item.company)}</td>
             <td class="py-2 px-4 text-center">${item.size}</td>
             <td class="py-2 px-4 text-center">
                 <div class="flex flex-col items-center justify-center gap-1">
                     <div class="flex items-center justify-center gap-2">
-                        <span>${Number(item.price).toFixed(2)}</span>
+                        ${offerPriceHtml(item)}
                         <button onclick="editRetailInvoiceItemTotal(${invIndex}, '${item.id}')" class="text-purple-600 text-xs underline font-normal"> تحكم</button>
                     </div>
                     ${item.priceEdited ? `<div class="text-[11px] text-amber-600">كان ${Number(item.priceEditedFrom).toFixed(2)} وبقى ${Number(item.price).toFixed(2)}</div>` : ''}
@@ -4902,7 +5585,7 @@ function buildRetailCardHTML(inv, index) {
 
     return `
             <div class="flex justify-between items-center mb-3">
-                <div class="font-semibold">${inv.customer}</div>
+                <div class="font-semibold flex items-center gap-2 flex-wrap">${inv.customer} ${pendingPillHtml(inv)}</div>
                 <div class="text-gray-500 text-sm">${formattedDate} - ${formattedTime}</div>
             </div>
             <div class="no-print text-xs font-semibold text-amber-600 mb-2 flex items-center gap-2">
@@ -4911,6 +5594,7 @@ function buildRetailCardHTML(inv, index) {
                 <span class="hidden-price-value hidden">${invoiceProfit.toFixed(2)} جنيه</span>
                 <button type="button" onclick="toggleOriginalPriceCell(this)" title="إظهار/إخفاء المكسب" class="icon-btn-sm">${icon('eye')}</button>
             </div>
+            ${pendingBannerHtml(inv)}
             ${stockStatusBlockHtml(inv, 'retail', index)}
             <button onclick="toggleRetailInvoiceDetails(${index})" class="text-green-600 underline mb-3">عرض المنتجات</button>
             <div id="retail-invoice-details-${index}" class="hidden">
@@ -4988,6 +5672,7 @@ function buildRetailCardHTML(inv, index) {
                             : `<span class="inv-badge-done">✓ تم السداد بالكامل</span>`)
                     }
                     ${stockUndoButtonHtml(inv, 'retail', index)}
+                    <button onclick="openDeliveryModal('retail', ${index})" class="inv-act inv-act-amber">📦 المستلم</button>
                     <button onclick="openReturnsModal('retail', ${index})" class="inv-act inv-act-purple">↩ مرتجع</button>
                     <button onclick="printRetailSavedInvoice(${index})" class="inv-act inv-act-blue">🖨 طباعة</button>
                     <button onclick="editRetailSavedInvoice(${index})" class="inv-act inv-act-amber">✎ تعديل</button>
@@ -5353,9 +6038,9 @@ window.printRetailSavedInvoice = async function(index) {
     const printItemsRows = (items) => items.map(item => `
                         <tr>
                             <td>${qtyLabel(item)}</td>
-                            <td>${item.productName}</td>
+                            <td>${item.productName}${printOfferBadge(item)}${pendingPrintNote(item)}</td>
                             <td>${item.size}</td>
-                            <td>${Number(item.subtotal).toFixed(2)}</td>
+                            <td>${printOfferTotal(item, true)}</td>
                         </tr>
     `).join('');
 
@@ -5581,6 +6266,7 @@ window.renderDebtsList = function() {
     const countEl = document.getElementById('debts-customers-count');
     const totalEl = document.getElementById('debts-total-value');
     if (!container) return;
+    renderPendingDeliveries();   // العملاء اللي لسه ماستلموش كل حاجتهم
 
     const searchInput = document.getElementById('search-debts-customer');
     const filter = searchInput ? searchInput.value.trim().toLowerCase() : '';
@@ -5795,7 +6481,7 @@ function applyRetailPriceAdjustment() {
 }
 
 // ==================== إضافة منتج لفاتورة القطاعي (النسخة المحدثة) ====================
-function addToRetailInvoice() {
+function addToRetailInvoiceCore() {
     const productName = document.getElementById('retail-product-search').value.trim();
     const size = document.getElementById('retail-size-select').value;
     const qtyInput = document.getElementById('retail-qty-input');
@@ -5824,7 +6510,7 @@ function addToRetailInvoice() {
     // (السعر ده خاص بالفاتورة دي بس — أي فاتورة تانية هترجع للسعر الأساسي عادي)
     // (بس لو السعر الأساسي لسه زي ما كان وقت الإضافة — لو اتغيّر في المنتج بياخد السعر الجديد)
     const sameItemInInvoice = retailInvoice.find(it =>
-        it.productName === product.name && String(it.size) === String(size)
+        !it.offerId && it.productName === product.name && String(it.size) === String(size)
         && it.basePrice !== undefined && Math.abs(Number(it.basePrice) - basePrice) < 0.005
     );
     if (sameItemInInvoice) {
@@ -6295,6 +6981,8 @@ window.openReturnsModal = function (kind, index) {
     const kindEl = document.getElementById('returns-modal-kind');
     if (kindEl) kindEl.textContent = kind === 'retail' ? 'فاتورة قطاعي' : 'فاتورة جملة';
 
+    const rs = document.getElementById('returns-search');
+    if (rs) rs.value = '';
     renderReturnsModalRows();
 
     const modal = document.getElementById('returns-modal');
@@ -6328,7 +7016,7 @@ function renderReturnsModalRows() {
     }
 
     container.innerHTML = rows.map((row, i) => `
-        <div class="border border-slate-200 rounded-xl p-3 ${row.available === 0 ? 'opacity-60 bg-slate-50' : 'bg-white'}">
+        <div data-return-row="${i}" data-search="${escHtmlSafe(normalizeArabicSearch(row.productName + ' ' + row.size))}" class="border border-slate-200 rounded-xl p-3 ${row.available === 0 ? 'opacity-60 bg-slate-50' : 'bg-white'}">
             <div class="flex justify-between items-center gap-3 flex-wrap mb-2">
                 <div class="min-w-0">
                     <div class="font-semibold text-slate-800 truncate">${row.productName}</div>
@@ -6356,8 +7044,24 @@ function renderReturnsModalRows() {
         </div>
     `).join('');
 
+    filterReturnsRows();
     updateReturnsPreview();
 }
+
+// البحث جوه نافذة المرتجع: بيفلتر منتجات الفاتورة دي بس (من غير ما يمسح الكميات المكتوبة)
+window.filterReturnsRows = function () {
+    const input = document.getElementById('returns-search');
+    const q = normalizeArabicSearch(input ? input.value : '');
+    const rowsEls = document.querySelectorAll('#returns-rows-container [data-return-row]');
+    let shown = 0;
+    rowsEls.forEach(el => {
+        const match = !q || (el.dataset.search || '').includes(q);
+        el.classList.toggle('hidden', !match);
+        if (match) shown++;
+    });
+    const countEl = document.getElementById('returns-search-count');
+    if (countEl) countEl.textContent = q ? (shown ? `ظهر ${shown} من ${rowsEls.length} منتج` : 'مفيش منتج بالاسم ده في الفاتورة دي') : `${rowsEls.length} منتج في الفاتورة`;
+};
 
 window.updateReturnsPreview = function () {
     if (!returnsContext) return;
@@ -6647,3 +7351,13 @@ function persistProductImage(productId) {
 
     saveProductImages();
 }
+
+
+// ==================== ربط العروض بإضافة/تعديل/حذف منتجات الفاتورة ====================
+function addToRetailInvoice() { addToRetailInvoiceCore(); refreshOffers(true); }
+(function () {
+    const origQty = window.updateRetailItemQty;
+    window.updateRetailItemQty = function (id, q) { origQty(id, q); refreshOffers(); };
+    const origRemove = window.removeRetailItemById;
+    window.removeRetailItemById = function (id) { origRemove(id); refreshOffers(); };
+})();
