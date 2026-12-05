@@ -457,9 +457,9 @@ function offerEntryName(e) {
 }
 function offerDealText(d) {
     const v = Number(d.value) || 0;
-    if (d.mode === 'amount') return `خصم ${v} جنيه`;
-    if (d.mode === 'bundle') return `المجموعة بـ ${v} جنيه`;
-    return `خصم ${v}%`;
+    if (d.mode === 'amount') return `خصم ${v} جنيه على المجموعة كلها (بيتوزع على المنتجات بنسبة سعر كل واحد)`;
+    if (d.mode === 'bundle') return `المجموعة كلها بـ ${v} جنيه`;
+    return `خصم ${v}% من سعر المجموعة`;
 }
 // سعر العرض الإجمالي من سعر المجموعة العادي
 function offerTotalFromDeal(d, regularTotal, sets) {
@@ -711,7 +711,17 @@ function updateOfferPreviews() {
         if (reg === null) { el.textContent = kind === 'wholesale' ? 'بعض المنتجات لسه ملهاش سعر تجاري' : ''; return; }
         if (!(v > 0)) { el.textContent = `المجموعة بسعرها العادي ≈ ${reg.toFixed(2)} جنيه`; return; }
         const after = Math.max(0, offerTotalFromDeal(d, reg, 1));
-        el.textContent = `المجموعة بسعرها العادي ≈ ${reg.toFixed(2)} ← بالعرض ≈ ${after.toFixed(2)} جنيه (توفير ${(reg - after).toFixed(2)})`;
+        // توزيع الخصم على كل منتج بنسبة سعره (الخصم بيتحسب على المجموعة كلها مش على كل منتج لوحده)
+        const factor = reg > 0 ? after / reg : 1;
+        const lines = offerDraft.entries.map(e => {
+            const p = (products || []).find(x => String(x.id) === String(e.productId));
+            let vs = p ? (p.variants || []) : [];
+            if (e.sizes && e.sizes.length) vs = vs.filter(x => e.sizes.map(String).includes(String(x.size)));
+            const prices = vs.map(x => kind === 'wholesale' ? Number(x.wholesalePrice) : Number(x.price)).filter(n => n > 0);
+            const line = (prices.length ? Math.min(...prices) : 0) * Math.max(1, Number(e.qty) || 1);
+            return `${offerEntryName(e)}: ${line.toFixed(2)} ← ${(line * factor).toFixed(2)} (−${(line - line * factor).toFixed(2)})`;
+        });
+        el.innerHTML = `المجموعة بسعرها العادي ≈ ${reg.toFixed(2)} ← بالعرض ≈ ${after.toFixed(2)} جنيه (توفير ${(reg - after).toFixed(2)} على المجموعة كلها)<br><span class="text-slate-400">${lines.join(' &nbsp;|&nbsp; ')}</span>`;
     });
 }
 function offerDealEditorHtml(kind, label) {
@@ -724,8 +734,8 @@ function offerDealEditorHtml(kind, label) {
         ${d.enabled ? `
         <div class="grid grid-cols-2 gap-3 mt-3">
             <select class="input-base" onchange="offerSetDeal('${kind}', 'mode', this.value)">
-                <option value="percent" ${d.mode === 'percent' ? 'selected' : ''}>خصم نسبة %</option>
-                <option value="amount" ${d.mode === 'amount' ? 'selected' : ''}>خصم مبلغ (جنيه)</option>
+                <option value="percent" ${d.mode === 'percent' ? 'selected' : ''}>خصم نسبة % من المجموعة</option>
+                <option value="amount" ${d.mode === 'amount' ? 'selected' : ''}>خصم مبلغ على المجموعة كلها</option>
                 <option value="bundle" ${d.mode === 'bundle' ? 'selected' : ''}>سعر المجموعة كلها</option>
             </select>
             <input type="number" min="0" step="0.01" class="input-base text-center font-bold" placeholder="القيمة"
@@ -3823,15 +3833,16 @@ function closeBulkPriceModal() {
 // للفاتورة، ولو مش موجود (فواتير قديمة قبل إضافة الخانة دي) بيرجع لنظام السعر الأساسي القديم
 // عشان أرقام المكسب القديمة متتغيرش فجأة.
 function getRetailItemCost(item) {
-    // لو السعر الأصلي متسجل فعلاً وأكبر من صفر، استخدمه.
-    // لو مش متسجل، أو متسجل بصفر (يعني المستخدم مادخلش سعر أصلي خالص)، ارجع للسعر
-    // الأساسي (السعر بعد المكسب اللي متسجل على المنتج قبل أي زيادة إضافية وقت البيع)
-    // عشان المكسب يتحسب من فرق النسبة بس، مش من السعر كله.
-    const original = Number(item.originalPrice) || 0;
-    if (item.originalPrice !== undefined && item.originalPrice !== null && item.originalPrice !== '' && original > 0) {
-        return original;
-    }
-    return Number(item.basePrice ?? item.price) || 0;
+    // المكسب = (سعر البيع − السعر الأصلي) × الكمية. السعر الأصلي المسجل في الفاتورة وقت البيع،
+    // ولو الصنف قديم ومفيهوش سعر أصلي متسجل بنجيبه من المنتج نفسه (من غير ما نعدّل الفاتورة).
+    const stored = Number(item.originalPrice) || 0;
+    if (stored > 0) return stored;
+    const product = typeof findProductByNameAndCompany === 'function' ? findProductByNameAndCompany(item.productName, item.company) : null;
+    const variant = product && Array.isArray(product.variants) ? product.variants.find(v => String(v.size) === String(item.size)) : null;
+    const current = variant ? (Number(variant.originalPrice) || 0) : 0;
+    if (current > 0) return current;
+    // مفيش سعر أصلي معروف للمنتج ده: مبنحسبش له مكسب (بدل ما نخمّن)
+    return Number(item.price) || 0;
 }
 
 // بيحسب مكسب فاتورة واحدة، مستبعدًا منتجات "البحر الأحمر" زي حساب المكسب العام بالظبط
@@ -3982,58 +3993,7 @@ window.renderProfitModal = function() {
     if (yearEl) yearEl.textContent = `${yearProfit.toFixed(2)} جنيه`;
 };
 
-// ==================== إعادة حساب مكسب الفواتير القديمة بالسعر الأصلي الحالي للمنتج ====================
-// بتدور على كل منتج في كل فاتورة قطاعي قديمة، وتجيب "السعر الأصلي" المسجل دلوقتي على نفس المنتج
-// والمقاس والشركة، وتحطه في الفاتورة عشان مكسبها يتحسب بيه بدل الطريقة القديمة.
-// لو المنتج اتحذف أو المقاس مبقاش موجود، بنسيب الفاتورة زي ما هي من غير تغيير.
-window.recalculateOldInvoicesProfit = function() {
-    const allSaved = (savedRetailInvoices || []).concat(savedInvoices || []);
-    if (allSaved.length === 0) {
-        return alert(' مفيش فواتير محفوظة أصلاً');
-    }
 
-    const confirmMsg = 'هيتم تحديث "السعر الأصلي" في كل الفواتير القديمة (قطاعي وتجار) بالسعر الأصلي الحالي المسجل على كل منتج، وهيتغير على أساسه حساب المكسب بتاعها. متابعة؟';
-    if (!confirm(confirmMsg)) return;
-
-    let updatedItemsCount = 0;
-    let updatedInvoicesCount = 0;
-
-    allSaved.forEach(inv => {
-        if (!Array.isArray(inv.items)) return;
-        let invoiceChanged = false;
-
-        inv.items.forEach(item => {
-            const product = findProductByNameAndCompany(item.productName, item.company);
-            if (!product || !Array.isArray(product.variants)) return;
-
-            const variant = product.variants.find(v => v.size === item.size);
-            if (!variant) return;
-
-            const currentOriginalPrice = Number(variant.originalPrice) || 0;
-            if (item.originalPrice !== currentOriginalPrice) {
-                item.originalPrice = currentOriginalPrice;
-                updatedItemsCount++;
-                invoiceChanged = true;
-            }
-        });
-
-        if (invoiceChanged) updatedInvoicesCount++;
-    });
-
-    if (updatedItemsCount === 0) {
-        showToast(' مفيش حاجة اتغيرت — كل الأسعار الأصلية متسجلة بالفعل', 'info');
-        closeProfitModal();
-        return;
-    }
-
-    saveAllRetailInvoices();
-    saveAllInvoices();
-    renderRetailInvoices();
-    renderSavedInvoices();
-    renderProfitModal();
-    showToast(` تم تحديث مكسب ${updatedInvoicesCount} فاتورة (${updatedItemsCount} منتج)`, 'success');
-    closeProfitModal();
-};
 
 (function () {
     const goTop = document.getElementById('go-top');
